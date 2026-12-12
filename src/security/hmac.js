@@ -54,6 +54,101 @@ export function verifyShopifyWebhookHmac (rawBody, hmacHeader, apiSecret) {
 }
 
 /**
+ * Signs an HttpOnly merchant session token bound to a specific Shopify shop domain.
+ */
+export function signMerchantSessionToken ({ shop, apiSecret, ttlSeconds = 3600, nowMs = Date.now() }) {
+  if (!apiSecret || !isValidShopDomain(shop)) {
+    throw new Error('apiSecret and valid shop are required to sign session token')
+  }
+  const payload = {
+    shop: shop.toLowerCase(),
+    exp: Math.floor(nowMs / 1000) + ttlSeconds
+  }
+  const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url')
+  const sig = crypto.createHmac('sha256', apiSecret).update(encoded).digest('base64url')
+  return `${encoded}.${sig}`
+}
+
+/**
+ * Verifies a signed merchant session cookie token and returns `{ valid, shop }`.
+ */
+export function verifyMerchantSessionToken (token, apiSecret, { nowMs = Date.now() } = {}) {
+  if (!token || !apiSecret || typeof token !== 'string') {
+    return { valid: false, reason: 'Missing session token' }
+  }
+  const parts = token.split('.')
+  if (parts.length !== 2) {
+    return { valid: false, reason: 'Malformed session token' }
+  }
+  const [encoded, sig] = parts
+  const expectedSig = crypto.createHmac('sha256', apiSecret).update(encoded).digest('base64url')
+  if (!safeEqual(expectedSig, sig)) {
+    return { valid: false, reason: 'Invalid session token signature' }
+  }
+  try {
+    const payload = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8'))
+    const nowSec = Math.floor(nowMs / 1000)
+    if (!payload.exp || nowSec > payload.exp) {
+      return { valid: false, reason: 'Session token expired' }
+    }
+    if (!isValidShopDomain(payload.shop)) {
+      return { valid: false, reason: 'Invalid shop in session token' }
+    }
+    return { valid: true, shop: payload.shop.toLowerCase() }
+  } catch {
+    return { valid: false, reason: 'Corrupt session token payload' }
+  }
+}
+
+/**
+ * Verifies a Shopify App Bridge HS256 session JWT (`Authorization: Bearer <token>`).
+ * Checks HS256 signature with `apiSecret`, `aud === apiKey`, `exp`/`nbf`, and `dest` shop domain.
+ */
+export function verifyShopifySessionJwt (jwtToken, { apiKey, apiSecret, nowMs = Date.now() }) {
+  if (!jwtToken || !apiSecret || !apiKey || typeof jwtToken !== 'string') {
+    return { valid: false, reason: 'Missing JWT or credentials' }
+  }
+  const parts = jwtToken.split('.')
+  if (parts.length !== 3) {
+    return { valid: false, reason: 'Malformed JWT' }
+  }
+  const [headerB64, payloadB64, sigB64] = parts
+  const expectedSig = crypto
+    .createHmac('sha256', apiSecret)
+    .update(`${headerB64}.${payloadB64}`)
+    .digest('base64url')
+  if (!safeEqual(expectedSig, sigB64)) {
+    return { valid: false, reason: 'Invalid JWT signature' }
+  }
+
+  try {
+    const header = JSON.parse(Buffer.from(headerB64, 'base64url').toString('utf8'))
+    if (header.alg !== 'HS256') {
+      return { valid: false, reason: 'Unsupported JWT algorithm' }
+    }
+    const payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8'))
+    const nowSec = Math.floor(nowMs / 1000)
+    if (payload.aud !== apiKey) {
+      return { valid: false, reason: 'JWT audience mismatch' }
+    }
+    if (!payload.exp || nowSec >= payload.exp) {
+      return { valid: false, reason: 'JWT expired' }
+    }
+    if (payload.nbf && nowSec < payload.nbf) {
+      return { valid: false, reason: 'JWT not yet valid' }
+    }
+    const destUrl = new URL(payload.dest)
+    const shop = destUrl.hostname.toLowerCase()
+    if (!isValidShopDomain(shop)) {
+      return { valid: false, reason: 'Invalid dest shop domain in JWT' }
+    }
+    return { valid: true, shop }
+  } catch {
+    return { valid: false, reason: 'Invalid JWT payload' }
+  }
+}
+
+/**
  * Verifies Svix webhook signatures used by Blink (`svix-id`, `svix-timestamp`, `svix-signature`).
  * Also supports `X-Blink-Signature` (HMAC-SHA256 hex) when configured with a custom HMAC secret.
  */
@@ -67,7 +162,6 @@ export function verifyBlinkWebhookSignature (rawBody, headers, secret, options =
 
   const bodyStr = Buffer.isBuffer(rawBody) ? rawBody.toString('utf8') : String(rawBody || '')
 
-  // Option 1: Svix signature headers (Blink dashboard webhooks use Svix)
   const svixId = normalizedHeaders['svix-id']
   const svixTs = normalizedHeaders['svix-timestamp']
   const svixSig = normalizedHeaders['svix-signature']
@@ -94,7 +188,6 @@ export function verifyBlinkWebhookSignature (rawBody, headers, secret, options =
     return { valid: false, reason: 'Svix signature mismatch' }
   }
 
-  // Option 2: Direct HMAC-SHA256 hex header
   const directSig = normalizedHeaders['x-blink-signature']
   if (directSig) {
     const expectedHex = crypto.createHmac('sha256', secret).update(bodyStr).digest('hex')

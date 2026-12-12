@@ -153,6 +153,7 @@ export function renderAdminDashboard ({ shop, config, maskedKey, invoices, appUr
       banner.textContent = 'Verifying Blink credentials...';
       const res = await fetch('/api/merchant/verify', {
         method: 'POST',
+        credentials: 'same-origin',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(collectPayload())
       });
@@ -164,6 +165,7 @@ export function renderAdminDashboard ({ shop, config, maskedKey, invoices, appUr
       banner.textContent = 'Saving configuration...';
       const res = await fetch('/api/merchant/config', {
         method: 'POST',
+        credentials: 'same-origin',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(collectPayload())
       });

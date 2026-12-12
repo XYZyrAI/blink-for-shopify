@@ -13,19 +13,23 @@ export class BlinkShopifyPaymentService {
     fetchImpl = globalThis.fetch,
     allowHttpLocalhost = false,
     shopifyApiVersion = '2025-10',
-    shopifyBaseUrlOverride = null
+    shopifyBaseUrlOverride = null,
+    blinkApiUrlOverride = null,
+    blinkPayUrlOverride = null
   }) {
     this.store = store
     this.fetchImpl = fetchImpl
     this.allowHttpLocalhost = allowHttpLocalhost
     this.shopifyApiVersion = shopifyApiVersion
     this.shopifyBaseUrlOverride = shopifyBaseUrlOverride
+    this.blinkApiUrlOverride = blinkApiUrlOverride
+    this.blinkPayUrlOverride = blinkPayUrlOverride
   }
 
-  _buildBlinkClient (shopConfig, overrides = {}) {
+  _buildBlinkClient (shopConfig) {
     const endpoints = resolveBlinkEndpoints(shopConfig.blinkEnv, {
-      apiUrl: overrides.apiUrl || shopConfig.blinkApiUrlOverride,
-      payUrl: overrides.payUrl || shopConfig.blinkPayUrlOverride
+      apiUrl: this.blinkApiUrlOverride || undefined,
+      payUrl: this.blinkPayUrlOverride || undefined
     })
     const client = new BlinkGraphQLClient({
       apiUrl: endpoints.apiUrl,
@@ -41,7 +45,7 @@ export class BlinkShopifyPaymentService {
       shop: shopConfig.shop,
       accessToken: shopConfig.shopifyAccessToken,
       apiVersion: this.shopifyApiVersion,
-      baseUrl: this.shopifyBaseUrlOverride || shopConfig.shopifyBaseUrlOverride || null,
+      baseUrl: this.shopifyBaseUrlOverride || null,
       fetchImpl: this.fetchImpl
     })
   }
@@ -56,7 +60,6 @@ export class BlinkShopifyPaymentService {
         fetchImpl: this.fetchImpl,
         allowHttpLocalhost: this.allowHttpLocalhost
       })
-      // Create zero-side-effect check by fetching LNURL-pay metadata directly
       const domainParts = String(configInput.lnAddress || '').trim().toLowerCase().split('@')
       if (domainParts.length !== 2) {
         return { valid: false, reason: 'Invalid Lightning Address format' }
@@ -83,6 +86,8 @@ export class BlinkShopifyPaymentService {
 
   /**
    * Creates or reuses an active Blink Lightning invoice for a Shopify order.
+   * When `shopConfig.shopifyAccessToken` is present and the call is not an Offsite Payments App session,
+   * always fetches the authoritative order amount, currency, and financial status from Shopify Admin API.
    */
   async createOrGetOrderInvoice ({
     shop,
@@ -97,7 +102,7 @@ export class BlinkShopifyPaymentService {
     if (!shopConfig) {
       throw new Error(`Shop not configured: ${shop}`)
     }
-    const normalizedOrderId = normalizeOrderGid(orderId)
+    const normalizedOrderId = paymentSessionId ? String(orderId) : normalizeOrderGid(orderId)
     const lockKey = `invoice:${shopConfig.shop}:${normalizedOrderId}`
 
     return this.store.withLock(lockKey, async () => {
@@ -106,7 +111,6 @@ export class BlinkShopifyPaymentService {
         if (existing.status === 'PAID') {
           return existing
         }
-        // Check if existing custodial invoice is still PENDING (not EXPIRED)
         if (existing.accountType === 'custodial' && existing.paymentHash) {
           try {
             const { client } = this._buildBlinkClient(shopConfig)
@@ -118,7 +122,6 @@ export class BlinkShopifyPaymentService {
               return existing
             }
           } catch {
-            // Fall through to reuse if not past local expiry
             if (existing.expiresAt && new Date(existing.expiresAt).getTime() > Date.now()) {
               return existing
             }
@@ -128,20 +131,38 @@ export class BlinkShopifyPaymentService {
         }
       }
 
-      // Resolve authoritative order amount & currency from Shopify Admin API if not explicitly passed
       let resolvedAmount = amount !== null ? Number(amount) : null
       let resolvedCurrency = currency ? String(currency).toUpperCase() : null
       let resolvedOrderName = orderName
 
-      if ((!resolvedAmount || !resolvedCurrency) && shopConfig.shopifyAccessToken) {
+      // Always verify authoritative order amount & currency from Shopify Admin API when installed
+      if (shopConfig.shopifyAccessToken && !paymentSessionId) {
         const shopify = this._buildShopifyClient(shopConfig)
         const order = await shopify.getOrder(normalizedOrderId)
         const money = order.totalOutstandingSet?.shopMoney || order.totalPriceSet?.shopMoney
-        resolvedAmount = Number(money?.amount)
-        resolvedCurrency = String(money?.currencyCode || 'USD').toUpperCase()
+        const authAmount = Number(money?.amount)
+        const authCurrency = String(money?.currencyCode || 'USD').toUpperCase()
+
+        // Reject client-supplied underpayment / currency tampering attempts
+        if (amount !== null && amount !== undefined && Number.isFinite(Number(amount))) {
+          if (Math.abs(Number(amount) - authAmount) > 0.01) {
+            const err = new Error('Client-supplied amount does not match authoritative Shopify order total')
+            err.statusCode = 400
+            throw err
+          }
+        }
+        if (currency && String(currency).toUpperCase() !== authCurrency) {
+          const err = new Error('Client-supplied currency does not match authoritative Shopify order currency')
+          err.statusCode = 400
+          throw err
+        }
+
+        resolvedAmount = authAmount
+        resolvedCurrency = authCurrency
         resolvedOrderName = resolvedOrderName || order.name
+
         if (order.displayFinancialStatus === 'PAID') {
-          const paidRecord = this.store.saveInvoice({
+          return this.store.saveInvoice({
             shop: shopConfig.shop,
             orderId: normalizedOrderId,
             orderName: resolvedOrderName,
@@ -153,7 +174,6 @@ export class BlinkShopifyPaymentService {
             fiatCurrency: resolvedCurrency,
             createdAt: new Date().toISOString()
           })
-          return paidRecord
         }
       }
 
@@ -268,7 +288,9 @@ export class BlinkShopifyPaymentService {
       return { handled: false, reason: `No Shopify order mapped to paymentHash ${paymentHash}` }
     }
 
-    const updated = await this.checkOrderSettlement(record.shop, record.orderId)
+    const updated = await this.checkOrderSettlement(record.shop, record.orderId, {
+      isPaymentSession: Boolean(record.paymentSessionId)
+    })
     return {
       handled: true,
       shop: record.shop,
@@ -282,12 +304,12 @@ export class BlinkShopifyPaymentService {
    * Checks live invoice settlement via Blink GraphQL (custodial) or LUD-21 verify (non-custodial),
    * and atomically updates Shopify when paid.
    */
-  async checkOrderSettlement (shop, orderId) {
+  async checkOrderSettlement (shop, orderId, { isPaymentSession = false } = {}) {
     const shopConfig = this.store.getShop(shop)
     if (!shopConfig) {
       throw new Error(`Shop not configured: ${shop}`)
     }
-    const normalizedOrderId = normalizeOrderGid(orderId)
+    const normalizedOrderId = isPaymentSession ? String(orderId) : normalizeOrderGid(orderId)
     const lockKey = `settle:${shopConfig.shop}:${normalizedOrderId}`
 
     return this.store.withLock(lockKey, async () => {

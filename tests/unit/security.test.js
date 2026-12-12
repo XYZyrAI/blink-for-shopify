@@ -5,8 +5,11 @@ import { validateOutboundUrl, isPrivateOrReservedIp } from '../../src/security/s
 import {
   isValidShopDomain,
   maskSecret,
+  signMerchantSessionToken,
   verifyBlinkWebhookSignature,
+  verifyMerchantSessionToken,
   verifyShopifyOAuthHmac,
+  verifyShopifySessionJwt,
   verifyShopifyWebhookHmac
 } from '../../src/security/hmac.js'
 
@@ -99,5 +102,29 @@ describe('Shopify & Blink HMAC / Svix Security', () => {
     assert.equal(maskSecret('blink_1234567890abcd'), 'blin...abcd')
     assert.equal(maskSecret('short'), '****')
     assert.equal(maskSecret(''), '')
+  })
+
+  it('signs and verifies merchant session tokens and Shopify App Bridge HS256 JWTs', () => {
+    const nowMs = 1_765_000_000_000
+    const token = signMerchantSessionToken({ shop: 'demo-store.myshopify.com', apiSecret: secret, ttlSeconds: 60, nowMs })
+    assert.equal(verifyMerchantSessionToken(token, secret, { nowMs }).shop, 'demo-store.myshopify.com')
+    assert.equal(verifyMerchantSessionToken(token, secret, { nowMs: nowMs + 120_000 }).valid, false)
+    assert.equal(verifyMerchantSessionToken(`${token}tamper`, secret, { nowMs }).valid, false)
+
+    const apiKey = 'shopify_client_123'
+    const header = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url')
+    const payload = Buffer.from(JSON.stringify({
+      aud: apiKey,
+      dest: 'https://demo-store.myshopify.com',
+      exp: Math.floor(nowMs / 1000) + 120,
+      nbf: Math.floor(nowMs / 1000) - 10
+    })).toString('base64url')
+    const sig = crypto.createHmac('sha256', secret).update(`${header}.${payload}`).digest('base64url')
+    const jwt = `${header}.${payload}.${sig}`
+
+    const jwtRes = verifyShopifySessionJwt(jwt, { apiKey, apiSecret: secret, nowMs })
+    assert.equal(jwtRes.valid, true)
+    assert.equal(jwtRes.shop, 'demo-store.myshopify.com')
+    assert.equal(verifyShopifySessionJwt(jwt, { apiKey: 'other_key', apiSecret: secret, nowMs }).valid, false)
   })
 })

@@ -12,8 +12,6 @@ import { createAppServer } from '../../src/server/app.js'
 
 /**
  * In-process Node HTTP request/response dispatcher for `http.Server` instances.
- * Exercises full `req` streaming (`readRawBody`), headers, redirects, and `res` output
- * without opening TCP sockets (works in restricted sandbox environments).
  */
 function dispatchToHttpServer (server, method, pathWithQuery, headers = {}, body = null) {
   return new Promise((resolve, reject) => {
@@ -63,6 +61,19 @@ function dispatchToHttpServer (server, method, pathWithQuery, headers = {}, body
   })
 }
 
+function makeSessionJwt ({ shop, apiKey, apiSecret }) {
+  const nowSec = Math.floor(Date.now() / 1000)
+  const header = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url')
+  const payload = Buffer.from(JSON.stringify({
+    aud: apiKey,
+    dest: `https://${shop}`,
+    exp: nowSec + 300,
+    nbf: nowSec - 10
+  })).toString('base64url')
+  const sig = crypto.createHmac('sha256', apiSecret).update(`${header}.${payload}`).digest('base64url')
+  return `${header}.${payload}.${sig}`
+}
+
 describe('End-to-End Blink for Shopify HTTP Integration', () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'blink-shopify-test-'))
 
@@ -70,7 +81,7 @@ describe('End-to-End Blink for Shopify HTTP Integration', () => {
     fs.rmSync(tmpDir, { recursive: true, force: true })
   })
 
-  it('completes OAuth, merchant config, BTC invoice, Svix webhook settlement, orderMarkAsPaid, and uninstall cleanup', async () => {
+  it('enforces merchant auth, rejects spoofed checkout amounts, settles via Svix webhook, and cleans up on uninstall', async () => {
     let invoiceStatus = 'PENDING'
     const shopifyCalls = []
     const mockBlinkOrigin = 'https://blink-mock.example'
@@ -154,18 +165,21 @@ describe('End-to-End Blink for Shopify HTTP Integration', () => {
       throw new Error(`Unexpected outbound fetch URL in test: ${target}`)
     }
 
+    const apiKey = 'key_123'
     const apiSecret = 'shpss_e2e_secret'
     const store = new PluginStore({ filePath: path.join(tmpDir, 'store.json') })
     const paymentService = new BlinkShopifyPaymentService({
       store,
       fetchImpl: routedFetch,
-      shopifyBaseUrlOverride: mockShopifyOrigin
+      shopifyBaseUrlOverride: mockShopifyOrigin,
+      blinkApiUrlOverride: `${mockBlinkOrigin}/graphql`,
+      blinkPayUrlOverride: 'https://pay.blink.sv'
     })
     const config = {
       port: 0,
       host: '127.0.0.1',
       appUrl: 'https://blink-shopify.example',
-      shopifyApiKey: 'key_123',
+      shopifyApiKey: apiKey,
       shopifyApiSecret: apiSecret,
       shopifyScopes: 'read_orders,write_orders',
       shopifyApiVersion: '2025-10',
@@ -179,12 +193,12 @@ describe('End-to-End Blink for Shopify HTTP Integration', () => {
       oauthBaseUrlOverride: mockShopifyOrigin
     })
 
-    // 0. Health & Admin UI render
+    // 0. Health check
     const healthRes = await dispatchToHttpServer(appServer, 'GET', '/health')
     assert.equal(healthRes.status, 200)
     assert.equal((await healthRes.json()).ok, true)
 
-    // 1. OAuth install -> callback with valid HMAC
+    // 1. OAuth install -> callback with valid HMAC mints HttpOnly session cookie
     const authRes = await dispatchToHttpServer(appServer, 'GET', '/auth?shop=e2e-shop.myshopify.com')
     assert.equal(authRes.status, 302)
     const state = new URL(authRes.headers.get('location')).searchParams.get('state')
@@ -199,8 +213,41 @@ describe('End-to-End Blink for Shopify HTTP Integration', () => {
     cbParams.set('hmac', crypto.createHmac('sha256', apiSecret).update(sorted).digest('hex'))
     const cbRes = await dispatchToHttpServer(appServer, 'GET', `/auth/callback?${cbParams.toString()}`)
     assert.equal(cbRes.status, 302)
+    const setCookie = cbRes.headers.get('set-cookie')
+    assert.ok(setCookie && setCookie.includes('blink_shop_session='))
+    const sessionCookie = setCookie.split(';')[0]
 
-    // 2. Save & verify merchant Blink config
+    // 2. Security check: unauthenticated & cross-shop merchant endpoints MUST be rejected
+    const unauthGet = await dispatchToHttpServer(appServer, 'GET', '/api/merchant/config?shop=e2e-shop.myshopify.com')
+    assert.equal(unauthGet.status, 401)
+    const unauthPost = await dispatchToHttpServer(
+      appServer,
+      'POST',
+      '/api/merchant/config',
+      { 'content-type': 'application/json' },
+      JSON.stringify({ shop: 'e2e-shop.myshopify.com', blinkApiKey: 'attacker_key' })
+    )
+    assert.equal(unauthPost.status, 401)
+    const unauthVerify = await dispatchToHttpServer(
+      appServer,
+      'POST',
+      '/api/merchant/verify',
+      { 'content-type': 'application/json' },
+      JSON.stringify({ shop: 'e2e-shop.myshopify.com', blinkApiKey: 'attacker_key' })
+    )
+    assert.equal(unauthVerify.status, 401)
+
+    const crossShopJwt = makeSessionJwt({ shop: 'attacker.myshopify.com', apiKey, apiSecret })
+    const crossShopPost = await dispatchToHttpServer(
+      appServer,
+      'POST',
+      '/api/merchant/config',
+      { 'content-type': 'application/json', authorization: `Bearer ${crossShopJwt}` },
+      JSON.stringify({ shop: 'e2e-shop.myshopify.com', blinkApiKey: 'attacker_key' })
+    )
+    assert.equal(crossShopPost.status, 403)
+
+    // 3. Authenticated merchant verify & config (via session cookie + App Bridge JWT), ignoring token injection
     const rawWhsec = crypto.randomBytes(32)
     const whsec = `whsec_${rawWhsec.toString('base64')}`
 
@@ -208,40 +255,45 @@ describe('End-to-End Blink for Shopify HTTP Integration', () => {
       appServer,
       'POST',
       '/api/merchant/verify',
-      { 'content-type': 'application/json' },
+      { 'content-type': 'application/json', cookie: sessionCookie },
       JSON.stringify({
         shop: 'e2e-shop.myshopify.com',
         accountType: 'custodial',
-        blinkApiKey: 'blink_secret_e2e_key',
-        blinkApiUrlOverride: `${mockBlinkOrigin}/graphql`
+        blinkApiKey: 'blink_secret_e2e_key'
       })
     )
     assert.equal(verifyRes.status, 200)
     assert.equal((await verifyRes.json()).valid, true)
 
+    const shopJwt = makeSessionJwt({ shop: 'e2e-shop.myshopify.com', apiKey, apiSecret })
     const saveRes = await dispatchToHttpServer(
       appServer,
       'POST',
       '/api/merchant/config',
-      { 'content-type': 'application/json' },
+      { 'content-type': 'application/json', authorization: `Bearer ${shopJwt}` },
       JSON.stringify({
         shop: 'e2e-shop.myshopify.com',
         accountType: 'custodial',
         walletType: 'bitcoin',
         blinkApiKey: 'blink_secret_e2e_key',
         blinkWebhookSecret: whsec,
-        blinkApiUrlOverride: `${mockBlinkOrigin}/graphql`,
-        blinkPayUrlOverride: 'https://pay.blink.sv'
+        shopifyAccessToken: 'injected_evil_token'
       })
     )
     assert.equal(saveRes.status, 200)
+    assert.equal(store.getShop('e2e-shop.myshopify.com').shopifyAccessToken, 'shpat_e2e_token')
 
-    const getCfg = await (await dispatchToHttpServer(appServer, 'GET', '/api/merchant/config?shop=e2e-shop.myshopify.com')).json()
+    const getCfg = await (await dispatchToHttpServer(
+      appServer,
+      'GET',
+      '/api/merchant/config?shop=e2e-shop.myshopify.com',
+      { cookie: sessionCookie }
+    )).json()
     assert.equal(getCfg.hasBlinkApiKey, true)
     assert.ok(!JSON.stringify(getCfg).includes('blink_secret_e2e_key'))
 
-    // 3. Create invoice via Checkout Extension API
-    const invRes = await dispatchToHttpServer(
+    // 4. Reject spoofed lower order amount on POST /api/checkout/invoice
+    const spoofedInvRes = await dispatchToHttpServer(
       appServer,
       'POST',
       '/api/checkout/invoice',
@@ -249,9 +301,21 @@ describe('End-to-End Blink for Shopify HTTP Integration', () => {
       JSON.stringify({
         shop: 'e2e-shop.myshopify.com',
         orderId: '9001',
-        orderName: '#9001',
-        amount: '50.00',
+        amount: '0.01',
         currency: 'USD'
+      })
+    )
+    assert.equal(spoofedInvRes.status, 400)
+
+    // 5. Create invoice using authoritative Shopify order amount (without trusting client amount)
+    const invRes = await dispatchToHttpServer(
+      appServer,
+      'POST',
+      '/api/checkout/invoice',
+      { 'content-type': 'application/json' },
+      JSON.stringify({
+        shop: 'e2e-shop.myshopify.com',
+        orderId: '9001'
       })
     )
     assert.equal(invRes.status, 200)
@@ -259,24 +323,29 @@ describe('End-to-End Blink for Shopify HTTP Integration', () => {
     assert.equal(invJson.paymentHash, 'e2e_hash_001')
     assert.equal(invJson.satoshis, 52000)
 
-    // 4. Hosted checkout page & Admin UI render safely
+    // 6. Hosted checkout page & authenticated Admin UI render safely
     const pageHtml = await (await dispatchToHttpServer(appServer, 'GET', '/checkout/e2e-shop.myshopify.com/9001')).text()
     assert.ok(pageHtml.includes('lnbc520u1testinvoice'))
-    const adminHtml = await (await dispatchToHttpServer(appServer, 'GET', '/?shop=e2e-shop.myshopify.com')).text()
+    const adminHtml = await (await dispatchToHttpServer(
+      appServer,
+      'GET',
+      '/?shop=e2e-shop.myshopify.com',
+      { cookie: sessionCookie }
+    )).text()
     assert.ok(adminHtml.includes('Blink Bitcoin &amp; Lightning Settings'))
 
-    // 5. Offsite Payments Session endpoint returns Blink checkout redirect URL
+    // 7. Offsite Payments Session endpoint returns Blink checkout redirect URL
     const psRes = await dispatchToHttpServer(
       appServer,
       'POST',
       '/api/payments/session',
       { 'content-type': 'application/json', 'shopify-shop-domain': 'e2e-shop.myshopify.com' },
-      JSON.stringify({ gid: '9001', id: '9001', amount: '50.00', currency: 'USD' })
+      JSON.stringify({ gid: 'gid://shopify/PaymentSession/ps_1', id: 'ps_1', amount: '50.00', currency: 'USD' })
     )
     assert.equal(psRes.status, 200)
-    assert.ok((await psRes.json()).redirect_url.includes('https://pay.blink.sv/checkout/e2e_hash_001'))
+    assert.ok((await psRes.json()).redirect_url.includes('https://pay.blink.sv/checkout/'))
 
-    // 6. Reject unauthenticated / forged Blink webhook
+    // 8. Reject unauthenticated / forged Blink webhook
     const webhookBody = JSON.stringify({ transaction: { initiationVia: { paymentHash: 'e2e_hash_001' } } })
     const badHookRes = await dispatchToHttpServer(
       appServer,
@@ -287,7 +356,7 @@ describe('End-to-End Blink for Shopify HTTP Integration', () => {
     )
     assert.equal(badHookRes.status, 401)
 
-    // 7. Valid Svix webhook triggers live Blink status check -> Shopify orderMarkAsPaid
+    // 9. Valid Svix webhook triggers live Blink status check -> Shopify orderMarkAsPaid
     invoiceStatus = 'PAID'
     const nowSec = Math.floor(Date.now() / 1000)
     const msgId = 'msg_e2e_1'
@@ -310,12 +379,12 @@ describe('End-to-End Blink for Shopify HTTP Integration', () => {
     assert.equal(hookJson.shopifyMarkedPaid, true)
     assert.ok(shopifyCalls.some((c) => c.body.includes('OrderMarkAsPaid')))
 
-    // 8. Polling confirms PAID
+    // 10. Polling confirms PAID
     const statusJson = await (await dispatchToHttpServer(appServer, 'GET', '/api/checkout/status?shop=e2e-shop.myshopify.com&orderId=9001')).json()
     assert.equal(statusJson.status, 'PAID')
     assert.equal(statusJson.shopifyMarkedPaid, true)
 
-    // 9. Shopify app/uninstalled webhook with valid HMAC removes shop credentials
+    // 11. Shopify app/uninstalled webhook with valid HMAC removes shop credentials
     const uninstallBody = JSON.stringify({ id: 1 })
     const shopifyHmac = crypto.createHmac('sha256', apiSecret).update(uninstallBody).digest('base64')
     const uninstallRes = await dispatchToHttpServer(
@@ -331,7 +400,12 @@ describe('End-to-End Blink for Shopify HTTP Integration', () => {
       uninstallBody
     )
     assert.equal(uninstallRes.status, 200)
-    const deletedRes = await dispatchToHttpServer(appServer, 'GET', '/api/merchant/config?shop=e2e-shop.myshopify.com')
+    const deletedRes = await dispatchToHttpServer(
+      appServer,
+      'GET',
+      '/api/merchant/config?shop=e2e-shop.myshopify.com',
+      { cookie: sessionCookie }
+    )
     assert.equal(deletedRes.status, 404)
   })
 })

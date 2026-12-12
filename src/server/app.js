@@ -3,13 +3,18 @@ import { URL } from 'node:url'
 import {
   isValidShopDomain,
   maskSecret,
+  signMerchantSessionToken,
   verifyBlinkWebhookSignature,
+  verifyMerchantSessionToken,
+  verifyShopifyOAuthHmac,
+  verifyShopifySessionJwt,
   verifyShopifyWebhookHmac
 } from '../security/hmac.js'
 import { buildOAuthInstallUrl, completeOAuthCallback } from '../shopify/oauth.js'
 import { renderAdminDashboard, renderCheckoutPage } from './views.js'
 
 const MAX_BODY_BYTES = 1024 * 1024 // 1 MiB
+const SESSION_COOKIE_NAME = 'blink_shop_session'
 
 function readRawBody (req) {
   return new Promise((resolve, reject) => {
@@ -38,10 +43,11 @@ function sendJson (res, statusCode, data) {
   res.end(body)
 }
 
-function sendHtml (res, statusCode, html) {
+function sendHtml (res, statusCode, html, extraHeaders = {}) {
   res.writeHead(statusCode, {
     'Content-Type': 'text/html; charset=utf-8',
-    'Cache-Control': 'no-store'
+    'Cache-Control': 'no-store',
+    ...extraHeaders
   })
   res.end(html)
 }
@@ -50,6 +56,65 @@ function setCorsHeaders (res) {
   res.setHeader('Access-Control-Allow-Origin', '*')
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization')
+}
+
+function parseCookies (cookieHeader) {
+  const cookies = {}
+  if (!cookieHeader || typeof cookieHeader !== 'string') return cookies
+  for (const part of cookieHeader.split(';')) {
+    const idx = part.indexOf('=')
+    if (idx === -1) continue
+    const key = part.slice(0, idx).trim()
+    const val = part.slice(idx + 1).trim()
+    if (key) cookies[key] = decodeURIComponent(val)
+  }
+  return cookies
+}
+
+function buildSessionCookieHeader (token, appUrl) {
+  const isHttps = String(appUrl || '').startsWith('https://')
+  const parts = [
+    `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
+    'Path=/',
+    'HttpOnly',
+    'SameSite=Lax',
+    'Max-Age=3600'
+  ]
+  if (isHttps) parts.push('Secure')
+  return parts.join('; ')
+}
+
+/**
+ * Authenticates merchant admin API calls via Shopify App Bridge HS256 Bearer JWT
+ * or signed HttpOnly session cookie issued upon OAuth / verified Shopify Admin launch.
+ */
+function authenticateMerchantRequest (req, config, expectedShop = null) {
+  const authHeader = String(req.headers.authorization || '')
+  if (authHeader.startsWith('Bearer ')) {
+    const jwt = authHeader.slice(7).trim()
+    const res = verifyShopifySessionJwt(jwt, {
+      apiKey: config.shopifyApiKey,
+      apiSecret: config.shopifyApiSecret
+    })
+    if (!res.valid) {
+      return { ok: false, status: 401, error: res.reason }
+    }
+    if (expectedShop && res.shop !== expectedShop.toLowerCase()) {
+      return { ok: false, status: 403, error: 'Authenticated shop does not match target shop' }
+    }
+    return { ok: true, shop: res.shop }
+  }
+
+  const cookies = parseCookies(req.headers.cookie)
+  const sessionToken = cookies[SESSION_COOKIE_NAME]
+  const cookieRes = verifyMerchantSessionToken(sessionToken, config.shopifyApiSecret)
+  if (!cookieRes.valid) {
+    return { ok: false, status: 401, error: 'Merchant authentication required' }
+  }
+  if (expectedShop && cookieRes.shop !== expectedShop.toLowerCase()) {
+    return { ok: false, status: 403, error: 'Authenticated shop does not match target shop' }
+  }
+  return { ok: true, shop: cookieRes.shop }
 }
 
 /**
@@ -81,21 +146,39 @@ export function createAppServer ({
         return sendJson(res, 200, { ok: true, service: 'blink-for-shopify' })
       }
 
-      // Merchant Admin Dashboard
+      // Merchant Admin Dashboard (issues signed session cookie only when Shopify launch HMAC or existing valid session is verified)
       if (req.method === 'GET' && pathname === '/') {
         const shop = (reqUrl.searchParams.get('shop') || '').toLowerCase()
-        const shopConfig = shop ? store.getShop(shop) : null
-        const invoices = shop ? store.listShopInvoices(shop) : []
+        const extraHeaders = {}
+        let authenticatedShop = null
+
+        if (shop && isValidShopDomain(shop) && reqUrl.searchParams.get('hmac')) {
+          if (!verifyShopifyOAuthHmac(reqUrl.searchParams, config.shopifyApiSecret)) {
+            return sendJson(res, 401, { error: 'Invalid Shopify launch HMAC' })
+          }
+          const sessionToken = signMerchantSessionToken({ shop, apiSecret: config.shopifyApiSecret })
+          extraHeaders['Set-Cookie'] = buildSessionCookieHeader(sessionToken, config.appUrl)
+          authenticatedShop = shop
+        } else {
+          const auth = authenticateMerchantRequest(req, config, shop || null)
+          if (auth.ok) {
+            authenticatedShop = auth.shop
+          }
+        }
+
+        const shopConfig = authenticatedShop ? store.getShop(authenticatedShop) : null
+        const invoices = authenticatedShop ? store.listShopInvoices(authenticatedShop) : []
         return sendHtml(
           res,
           200,
           renderAdminDashboard({
-            shop,
+            shop: authenticatedShop || shop,
             config: shopConfig,
             maskedKey: maskSecret(shopConfig?.blinkApiKey),
             invoices,
             appUrl: config.appUrl
-          })
+          }),
+          extraHeaders
         )
       }
 
@@ -117,7 +200,7 @@ export function createAppServer ({
         return
       }
 
-      // Shopify OAuth Callback
+      // Shopify OAuth Callback (mints signed HttpOnly merchant session cookie)
       if (req.method === 'GET' && pathname === '/auth/callback') {
         const state = reqUrl.searchParams.get('state') || ''
         const stateEntry = store.consumeOAuthState(state)
@@ -133,18 +216,29 @@ export function createAppServer ({
           shopifyAccessToken: tokenRes.accessToken,
           shopifyScope: tokenRes.scope
         })
-        res.writeHead(302, { Location: `/?shop=${encodeURIComponent(tokenRes.shop)}` })
+        const sessionToken = signMerchantSessionToken({
+          shop: tokenRes.shop,
+          apiSecret: config.shopifyApiSecret
+        })
+        res.writeHead(302, {
+          Location: `/?shop=${encodeURIComponent(tokenRes.shop)}`,
+          'Set-Cookie': buildSessionCookieHeader(sessionToken, config.appUrl)
+        })
         res.end()
         return
       }
 
-      // Merchant Config Read (never returns raw API key or Shopify token)
+      // Merchant Config Read (authenticated; never returns raw API key or Shopify token)
       if (req.method === 'GET' && pathname === '/api/merchant/config') {
-        const shop = (reqUrl.searchParams.get('shop') || '').toLowerCase()
-        if (!isValidShopDomain(shop)) {
+        const requestedShop = (reqUrl.searchParams.get('shop') || '').toLowerCase()
+        if (requestedShop && !isValidShopDomain(requestedShop)) {
           return sendJson(res, 400, { error: 'Invalid shop domain' })
         }
-        const cfg = store.getShop(shop)
+        const auth = authenticateMerchantRequest(req, config, requestedShop || null)
+        if (!auth.ok) {
+          return sendJson(res, auth.status, { error: auth.error })
+        }
+        const cfg = store.getShop(auth.shop)
         if (!cfg) {
           return sendJson(res, 404, { error: 'Shop not found' })
         }
@@ -162,14 +256,19 @@ export function createAppServer ({
         })
       }
 
-      // Merchant Config Update
+      // Merchant Config Update (authenticated; never accepts shopifyAccessToken or Blink URL overrides)
       if (req.method === 'POST' && pathname === '/api/merchant/config') {
         const raw = await readRawBody(req)
         const body = JSON.parse(raw.toString('utf8') || '{}')
-        const shop = String(body.shop || '').toLowerCase()
-        if (!isValidShopDomain(shop)) {
+        const requestedShop = body.shop ? String(body.shop).toLowerCase() : null
+        if (requestedShop && !isValidShopDomain(requestedShop)) {
           return sendJson(res, 400, { error: 'Invalid shop domain' })
         }
+        const auth = authenticateMerchantRequest(req, config, requestedShop)
+        if (!auth.ok) {
+          return sendJson(res, auth.status, { error: auth.error })
+        }
+        const shop = auth.shop
         const existing = store.getShop(shop)
         const patch = {
           accountType: body.accountType === 'non_custodial' ? 'non_custodial' : 'custodial',
@@ -181,9 +280,6 @@ export function createAppServer ({
         if (body.blinkApiKey) patch.blinkApiKey = String(body.blinkApiKey).trim()
         if (body.lnAddress !== undefined) patch.lnAddress = String(body.lnAddress).trim().toLowerCase()
         if (body.blinkWebhookSecret) patch.blinkWebhookSecret = String(body.blinkWebhookSecret).trim()
-        if (body.blinkApiUrlOverride) patch.blinkApiUrlOverride = String(body.blinkApiUrlOverride).trim()
-        if (body.blinkPayUrlOverride) patch.blinkPayUrlOverride = String(body.blinkPayUrlOverride).trim()
-        if (body.shopifyAccessToken) patch.shopifyAccessToken = String(body.shopifyAccessToken).trim()
 
         const saved = store.upsertShop(shop, patch)
         return sendJson(res, 200, {
@@ -195,18 +291,24 @@ export function createAppServer ({
         })
       }
 
-      // Merchant Blink Credential Verification
+      // Merchant Blink Credential Verification (authenticated)
       if (req.method === 'POST' && pathname === '/api/merchant/verify') {
         const raw = await readRawBody(req)
         const body = JSON.parse(raw.toString('utf8') || '{}')
-        const shopCfg = body.shop ? store.getShop(String(body.shop).toLowerCase()) : null
+        const requestedShop = body.shop ? String(body.shop).toLowerCase() : null
+        if (requestedShop && !isValidShopDomain(requestedShop)) {
+          return sendJson(res, 400, { error: 'Invalid shop domain' })
+        }
+        const auth = authenticateMerchantRequest(req, config, requestedShop)
+        if (!auth.ok) {
+          return sendJson(res, auth.status, { error: auth.error })
+        }
+        const shopCfg = store.getShop(auth.shop)
         const verifyInput = {
           accountType: body.accountType || shopCfg?.accountType || 'custodial',
           blinkEnv: body.blinkEnv || shopCfg?.blinkEnv || 'blink',
           blinkApiKey: body.blinkApiKey || shopCfg?.blinkApiKey || '',
-          lnAddress: body.lnAddress || shopCfg?.lnAddress || '',
-          blinkApiUrlOverride: body.blinkApiUrlOverride || shopCfg?.blinkApiUrlOverride,
-          blinkPayUrlOverride: body.blinkPayUrlOverride || shopCfg?.blinkPayUrlOverride
+          lnAddress: body.lnAddress || shopCfg?.lnAddress || ''
         }
         const verification = await paymentService.verifyMerchantBlinkConfig(verifyInput)
         return sendJson(res, verification.valid ? 200 : 400, verification)
@@ -276,15 +378,20 @@ export function createAppServer ({
         if (!isValidShopDomain(shop)) {
           return sendJson(res, 400, { error: 'Invalid shop domain' })
         }
+        const shopConfig = store.getShop(shop)
+        if (!shopConfig?.shopifyAccessToken) {
+          return sendJson(res, 401, { error: 'Shop is not installed via Shopify OAuth' })
+        }
         const returnUrl = body.payment_method?.data?.return_url || body.returnUrl || null
+        const sessionId = body.gid || body.id
         const invoice = await paymentService.createOrGetOrderInvoice({
           shop,
-          orderId: body.gid || body.id,
+          orderId: sessionId,
           orderName: body.id,
           amount: body.amount,
           currency: body.currency,
           returnUrl,
-          paymentSessionId: body.gid || body.id
+          paymentSessionId: sessionId
         })
         const redirectUrl = invoice.checkoutUrl || `${config.appUrl}/checkout/${encodeURIComponent(shop)}/${encodeURIComponent(invoice.orderId)}`
         return sendJson(res, 200, { redirect_url: redirectUrl })
@@ -348,7 +455,7 @@ export function createAppServer ({
 
       return sendJson(res, 404, { error: 'Not found' })
     } catch (err) {
-      return sendJson(res, 500, { error: err?.message || 'Internal server error' })
+      return sendJson(res, err?.statusCode || 500, { error: err?.message || 'Internal server error' })
     }
   })
 

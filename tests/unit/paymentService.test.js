@@ -55,6 +55,25 @@ describe('BlinkShopifyPaymentService', () => {
         }
       }
 
+      if (body.query.includes('GetOrder')) {
+        return {
+          ok: true,
+          status: 200,
+          async json () {
+            return {
+              data: {
+                order: {
+                  id: 'gid://shopify/Order/5001',
+                  name: '#1001',
+                  displayFinancialStatus: 'PENDING',
+                  totalOutstandingSet: { shopMoney: { amount: '19.99', currencyCode: 'USD' } }
+                }
+              }
+            }
+          }
+        }
+      }
+
       if (url.includes('OrderMarkAsPaid') || body.query.includes('OrderMarkAsPaid')) {
         markPaidCalls++
         return { ok: true, status: 200, async json () { return { data: { orderMarkAsPaid: { order: { id: 'gid://shopify/Order/5001', displayFinancialStatus: 'PAID' }, userErrors: [] } } } } }
@@ -64,6 +83,18 @@ describe('BlinkShopifyPaymentService', () => {
     }
 
     const svc = new BlinkShopifyPaymentService({ store, fetchImpl: fakeFetch })
+
+    // Spoofed lower amount must be rejected when shop has shopifyAccessToken
+    await assert.rejects(
+      () => svc.createOrGetOrderInvoice({
+        shop: 'demo-store.myshopify.com',
+        orderId: '5001',
+        amount: '0.01',
+        currency: 'USD'
+      }),
+      /does not match authoritative Shopify order total/
+    )
+    assert.equal(createCalls, 0)
 
     const inv1 = await svc.createOrGetOrderInvoice({
       shop: 'demo-store.myshopify.com',
