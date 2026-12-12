@@ -1,0 +1,24 @@
+api_version = "2025-10"
+
+[[extensions]]
+type = "ui_extension"
+name = "Blink Lightning Checkout"
+handle = "blink-checkout-ui"
+
+[[extensions.targeting]]
+module = "./src/Checkout.jsx"
+target = "purchase.thank-you.block.render"
+
+[[extensions.targeting]]
+module = "./src/Checkout.jsx"
+target = "customer-account.order-status.block.render"
+
+[extensions.capabilities]
+network_access = true
+
+[extensions.settings]
+  [[extensions.settings.fields]]
+  key = "backend_url"
+  type = "single_line_text_field"
+  name = "Blink App Backend URL"
+  description = "HTTPS origin of your deployed Blink for Shopify backend (e.g. https://blink-shopify.example.com)"

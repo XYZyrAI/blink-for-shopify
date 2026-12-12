@@ -1,0 +1,8 @@
+node_modules/
+.env
+.env.local
+data/*.json
+!data/.gitkeep
+coverage/
+*.log
+.shopify/

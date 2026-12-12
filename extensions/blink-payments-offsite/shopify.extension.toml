@@ -1,0 +1,17 @@
+# Optional Shopify Offsite Payments App Extension manifest.
+# Requires Shopify Payments Partner approval in Shopify Partner Dashboard.
+# Merchants without Payments Partner access should use `blink-checkout-ui` + Manual Payment Method.
+
+api_version = "2025-10"
+
+[[extensions]]
+type = "payments_extension"
+name = "Blink Bitcoin & Lightning"
+handle = "blink-payments-offsite"
+payment_session_url = "https://your-blink-shopify-app.example.com/api/payments/session"
+refund_session_url = "https://your-blink-shopify-app.example.com/api/payments/refund"
+supported_countries = [ "US", "SV", "CA", "GB", "DE", "CH", "BR", "GT", "MX", "ZA", "AU" ]
+supported_payment_methods = [ "bitcoin_lightning", "bitcoin" ]
+supports_oversell_protection = false
+supports_3ds = false
+test_mode_available = true

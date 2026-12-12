@@ -1,0 +1,30 @@
+# Blink for Shopify - App Configuration
+# See https://shopify.dev/docs/apps/tools/cli/configuration
+
+client_id = "your_shopify_api_key"
+name = "Blink Bitcoin & Lightning"
+application_url = "https://your-blink-shopify-app.example.com"
+embedded = true
+
+[build]
+automatically_update_urls_on_dev = true
+include_config_on_deploy = true
+
+[access_scopes]
+scopes = "read_orders,write_orders,read_payment_customizations"
+
+[auth]
+redirect_urls = [
+  "https://your-blink-shopify-app.example.com/auth/callback"
+]
+
+[webhooks]
+api_version = "2025-10"
+
+  [[webhooks.subscriptions]]
+  topics = [ "orders/create", "orders/cancelled", "app/uninstalled" ]
+  uri = "/api/webhooks/shopify"
+
+  [[webhooks.subscriptions]]
+  compliance_topics = [ "customers/data_request", "customers/redact", "shop/redact" ]
+  uri = "/api/webhooks/shopify/compliance"
