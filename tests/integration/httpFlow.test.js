@@ -82,7 +82,8 @@ describe('End-to-End Blink for Shopify HTTP Integration', () => {
   })
 
   it('enforces merchant auth, rejects spoofed checkout amounts, settles via Svix webhook, and cleans up on uninstall', async () => {
-    let invoiceStatus = 'PENDING'
+    let invCounter = 0
+    const invoiceStatuses = new Map()
     const shopifyCalls = []
     const mockBlinkOrigin = 'https://blink-mock.example'
     const mockShopifyOrigin = 'https://e2e-shop.myshopify.com'
@@ -101,13 +102,16 @@ describe('End-to-End Blink for Shopify HTTP Integration', () => {
         } else if (parsed.query.includes('currencyConversionEstimation')) {
           payload = { data: { currencyConversionEstimation: { usdCentAmount: 5000, btcSatAmount: 52000 } } }
         } else if (parsed.query.includes('lnInvoiceCreate')) {
+          invCounter += 1
+          const hash = `e2e_hash_00${invCounter}`
+          invoiceStatuses.set(hash, 'PENDING')
           payload = {
             data: {
               lnInvoiceCreate: {
                 errors: [],
                 invoice: {
-                  paymentHash: 'e2e_hash_001',
-                  paymentRequest: 'lnbc520u1testinvoice',
+                  paymentHash: hash,
+                  paymentRequest: `lnbc520u1testinvoice${invCounter}`,
                   paymentStatus: 'PENDING',
                   satoshis: 52000,
                   createdAt: new Date().toISOString()
@@ -116,8 +120,9 @@ describe('End-to-End Blink for Shopify HTTP Integration', () => {
             }
           }
         } else if (parsed.query.includes('lnInvoicePaymentStatusByHash')) {
+          const hash = parsed.variables?.input?.paymentHash
           payload = {
-            data: { lnInvoicePaymentStatusByHash: { paymentHash: 'e2e_hash_001', status: invoiceStatus } }
+            data: { lnInvoicePaymentStatusByHash: { paymentHash: hash, status: invoiceStatuses.get(hash) || 'PENDING' } }
           }
         } else {
           payload = { errors: [{ message: 'Unhandled mock query' }] }
@@ -140,6 +145,10 @@ describe('End-to-End Blink for Shopify HTTP Integration', () => {
           if (parsed.query.includes('OrderMarkAsPaid')) {
             payload = {
               data: { orderMarkAsPaid: { order: { id: parsed.variables.input.id, displayFinancialStatus: 'PAID' }, userErrors: [] } }
+            }
+          } else if (parsed.query.includes('PaymentSessionResolve')) {
+            payload = {
+              data: { paymentSessionResolve: { paymentSession: { id: parsed.variables.id, state: { code: 'RESOLVED' } }, userErrors: [] } }
             }
           } else {
             payload = {
@@ -334,7 +343,7 @@ describe('End-to-End Blink for Shopify HTTP Integration', () => {
     )).text()
     assert.ok(adminHtml.includes('Blink Bitcoin &amp; Lightning Settings'))
 
-    // 7. Offsite Payments Session endpoint returns Blink checkout redirect URL
+    // 7. Offsite Payments Session endpoint returns unique Blink checkout redirect URL
     const psRes = await dispatchToHttpServer(
       appServer,
       'POST',
@@ -343,7 +352,7 @@ describe('End-to-End Blink for Shopify HTTP Integration', () => {
       JSON.stringify({ gid: 'gid://shopify/PaymentSession/ps_1', id: 'ps_1', amount: '50.00', currency: 'USD' })
     )
     assert.equal(psRes.status, 200)
-    assert.ok((await psRes.json()).redirect_url.includes('https://pay.blink.sv/checkout/'))
+    assert.ok((await psRes.json()).redirect_url.includes('https://pay.blink.sv/checkout/e2e_hash_002'))
 
     // 8. Reject unauthenticated / forged Blink webhook
     const webhookBody = JSON.stringify({ transaction: { initiationVia: { paymentHash: 'e2e_hash_001' } } })
@@ -357,7 +366,7 @@ describe('End-to-End Blink for Shopify HTTP Integration', () => {
     assert.equal(badHookRes.status, 401)
 
     // 9. Valid Svix webhook triggers live Blink status check -> Shopify orderMarkAsPaid
-    invoiceStatus = 'PAID'
+    invoiceStatuses.set('e2e_hash_001', 'PAID')
     const nowSec = Math.floor(Date.now() / 1000)
     const msgId = 'msg_e2e_1'
     const svixSig = crypto.createHmac('sha256', rawWhsec).update(`${msgId}.${nowSec}.${webhookBody}`).digest('base64')
